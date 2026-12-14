@@ -88,9 +88,11 @@ Leave the backup password unchanged while the proxy is on. Changing it makes Aut
 
 1. In the Mac app click **Stop & Decrypt** and type your Authy backup password. It is used on the Mac only and cleared after unlocking.
 2. Tokens that fail to decrypt, usually ones saved under an older backup password, are listed by name. You can retry them with another password.
-3. Click **Export CSV…** and save to a **local** folder such as Downloads. The app warns before saving into a cloud-synced folder. The file holds every secret in plain text: do not open it in a spreadsheet app, and do not email or upload it.
+3. Leave the format on **Apple Passwords (CSV)** and click **Export CSV…**. Save to a **local** folder such as Downloads. The app warns before saving into a cloud-synced folder. The file holds every secret in plain text: do not open it in a spreadsheet app, and do not email or upload it.
 
 The CSV has the columns `Title,URL,Username,Password,Notes,OTPAuth`. `OTPAuth` is a standard `otpauth://totp/Issuer:account?secret=…&issuer=…` URI. `URL` is filled only when a token's issuer is itself a domain name, and `Password` is always empty. Every decrypted token is exported.
+
+Going somewhere other than Apple Passwords? See [Other export formats](#other-export-formats).
 
 ## Step 6: Import into Apple Passwords
 
@@ -124,7 +126,7 @@ Do all of this. A trusted certificate and a plaintext CSV are the two things not
 
 On the Mac:
 
-1. In the app click **Delete <file>.csv**, or delete the file yourself, and empty the Trash.
+1. In the app click **Delete** for each file you exported, or delete them yourself, and empty the Trash.
 2. Click **Finish & Clean Up**. It stops the proxy, clears decrypted codes from memory, and deletes the captured backup and the certificate's private key.
 3. Quit the app.
 
@@ -139,6 +141,29 @@ On the iPhone:
 5. Open Authy and confirm your tokens are still there.
 
 Keep Authy installed until you have signed in to your important accounts with codes from Passwords. For the accounts that matter most, consider re-enrolling two-factor authentication afterwards: a new secret is the only way to fully retire one that has been in a plaintext file.
+
+## Other export formats
+
+**Only the Apple Passwords CSV is guaranteed.** It is the one format confirmed with a real import (105 tokens into Passwords on macOS). Every other format below is written to that app's published import format and passes the built-in structure checks, but nobody has yet confirmed an import with it. Treat them as untested: after importing, check every code against Authy, and keep Authy until you have.
+
+Pick the format from the menu above the export button.
+
+| Format | For | Status |
+| --- | --- | --- |
+| Apple Passwords (CSV) | Passwords on macOS 15 or later | **Tested** |
+| `otpauth://` list (text) | Ente Auth, Aegis, and other apps with a plain-text import | Untested |
+| QR codes (web page) | Google Authenticator, Microsoft Authenticator, anything that scans a QR code | Untested |
+| Bitwarden Password Manager (CSV) | Bitwarden vault; the code is attached to a login item | Untested |
+| Bitwarden Authenticator (JSON) | The standalone Bitwarden Authenticator app | Untested |
+| Proton Authenticator (JSON) | Proton Authenticator | Untested |
+| 2FAS backup (`.2fas`) | 2FAS, and apps that import 2FAS backups | Untested |
+| Aegis vault (JSON) | Aegis, and apps that import unencrypted Aegis vaults | Untested |
+
+The `otpauth://` list is the most widely accepted: one standard address per line, the same text a setup QR code contains. If your app is not listed, try that first, or the QR page.
+
+1Password is not offered. Its CSV import requires a username, password and website for every login and has no documented column for one-time codes, so a file of codes alone does not fit.
+
+Every export holds your secrets in plain text, whatever the format. The app keeps a delete button for each file it wrote. If you confirm that one of the untested formats imports correctly, please open an issue saying which app and version, so it can be marked tested.
 
 ## Troubleshooting
 
@@ -182,12 +207,12 @@ Cable mode is stricter but less reliable: some iPhones leave Wi-Fi while Persona
 
 ```sh
 ./build.sh
-build/AuthyMigrator.app/Contents/MacOS/AuthyMigrator --selftest      # 28 checks, no network needed
+build/AuthyMigrator.app/Contents/MacOS/AuthyMigrator --selftest      # no network needed
 build/AuthyMigrator.app/Contents/MacOS/AuthyMigrator --proxytest 20  # headless proxy on port 8080 for 20 s
 ```
 
 `--demo-shots <folder>` regenerates the README screenshots: it shows each screen with made-up sample data and saves a PNG of each. In that mode the app starts no proxy, creates no certificate and reads nothing saved.
 
-Building requires macOS 14 or later. The self-test covers the certificate chain, the CA's name constraint, decryption with and without `unique_iv`, secret clean-up, CSV formatting, duplicate detection and the proxy's address rules. A `WARN-` line about the name constraint means this macOS is not enforcing it; the 24-hour lifetime still applies.
+Building requires macOS 14 or later. The self-test covers the certificate chain, the CA's name constraint, decryption with and without `unique_iv`, secret clean-up, the layout of every export format, duplicate detection and the proxy's address rules. A `WARN-` line about the name constraint means this macOS is not enforcing it; the 24-hour lifetime still applies.
 
 To force a fresh certificate authority, delete `~/Library/Application Support/AuthyMigrator` and relaunch.

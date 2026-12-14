@@ -26,7 +26,10 @@ final class AppController: ObservableObject {
     @Published var macIP: String = "…"
     @Published var caFingerprint: String = ""
     @Published var savedCaptureCount: Int = 0
-    @Published var exportedCSV: URL? = nil
+    /// Every export file written in this session that has not been deleted yet. Each holds
+    /// the secrets in plain text, so the app keeps offering to delete them.
+    @Published var exportedFiles: [URL] = []
+    @Published var exportFormat: ExportFormat = .applePasswords
     @Published var duplicateCount: Int = 0
 
     /// The iPhone on a cable, once found. Only used in cable mode (`--cable`).
@@ -233,20 +236,23 @@ final class AppController: ObservableObject {
 
     // MARK: Export flow
 
-    func exportCSV() {
+    func exportFile() {
         guard !decryptedTokens.isEmpty else { statusMessage = "Nothing to export yet."; return }
-        if let result = Exporter.savePanel(tokens: decryptedTokens) {
-            exportedCSV = result.url
+        let format = exportFormat
+        if let result = Exporter.savePanel(tokens: decryptedTokens, format: format) {
+            if !exportedFiles.contains(result.url) { exportedFiles.append(result.url) }
             duplicateCount = result.summary.duplicateCount
-            statusMessage = "Saved \(result.url.lastPathComponent) with \(result.summary.rowCount) code(s). Import it into Passwords, then delete it."
+            let next = format.isTested
+                ? "Import it into Passwords, then delete it."
+                : "This format is untested: check the result in the other app, then delete the file."
+            statusMessage = "Saved \(result.url.lastPathComponent) with \(result.summary.rowCount) code(s). \(next)"
             NSWorkspace.shared.activateFileViewerSelecting([result.url])
         }
     }
 
-    func deleteExportedCSV() {
-        guard let url = exportedCSV else { return }
+    func deleteExportedFile(_ url: URL) {
         SecureStore.wipeAndDelete(url)
-        exportedCSV = nil
+        exportedFiles.removeAll { $0 == url }
         statusMessage = "Deleted \(url.lastPathComponent)."
     }
 

@@ -381,15 +381,33 @@ private struct DoneStep: View {
 
     private var exportButtons: some View {
         VStack(spacing: 8) {
+            Picker("Export for", selection: $controller.exportFormat) {
+                ForEach(ExportFormat.allCases) { format in
+                    Text(format.menuTitle).tag(format)
+                }
+            }
+            .pickerStyle(.menu)
+
             Button {
-                controller.exportCSV()
+                controller.exportFile()
             } label: {
-                Label("Export CSV…", systemImage: "square.and.arrow.up")
+                Label(controller.exportFormat.buttonTitle, systemImage: "square.and.arrow.up")
                     .frame(maxWidth: .infinity)
             }
             .controlSize(.large)
             .keyboardShortcut(.defaultAction)
             .disabled(okCount == 0)
+
+            if !controller.exportFormat.isTested {
+                Text("Untested format. Only the Apple Passwords CSV has been confirmed with a real import. This file follows the other app's published import format, but check every code after importing and keep Authy until you have.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(controller.exportFormat.importHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
             if controller.duplicateCount > 0 {
                 Text("\(controller.duplicateCount) entr\(controller.duplicateCount == 1 ? "y shares" : "ies share") a secret with another entry. Both are exported and the duplicate is marked in its Notes.")
@@ -397,14 +415,16 @@ private struct DoneStep: View {
                     .foregroundStyle(.secondary)
             }
 
-            if let csv = controller.exportedCSV {
+            ForEach(controller.exportedFiles, id: \.self) { file in
                 Button(role: .destructive) {
-                    controller.deleteExportedCSV()
+                    controller.deleteExportedFile(file)
                 } label: {
-                    Label("Delete \(csv.lastPathComponent)", systemImage: "trash")
+                    Label("Delete \(file.lastPathComponent)", systemImage: "trash")
                         .frame(maxWidth: .infinity)
                 }
-                Text("The CSV holds every secret in plain text. Delete it once the import is confirmed.")
+            }
+            if !controller.exportedFiles.isEmpty {
+                Text("Each exported file holds every secret in plain text. Delete it once the import is confirmed.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -441,14 +461,16 @@ private struct CleanedStep: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
-                if let csv = controller.exportedCSV {
+                ForEach(controller.exportedFiles, id: \.self) { file in
                     Button(role: .destructive) {
-                        controller.deleteExportedCSV()
+                        controller.deleteExportedFile(file)
                     } label: {
-                        Label("Delete \(csv.lastPathComponent)", systemImage: "trash")
+                        Label("Delete \(file.lastPathComponent)", systemImage: "trash")
                             .frame(maxWidth: .infinity)
                     }
-                    Text("The exported CSV is still on disk and holds every secret in plain text.")
+                }
+                if !controller.exportedFiles.isEmpty {
+                    Text("Exported files are still on disk and hold every secret in plain text.")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
