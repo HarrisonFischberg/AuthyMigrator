@@ -216,3 +216,11 @@ build/AuthyMigrator.app/Contents/MacOS/AuthyMigrator --proxytest 20  # headless 
 Building requires macOS 14 or later. The self-test covers the certificate chain, the CA's name constraint, decryption with and without `unique_iv`, secret clean-up, the layout of every export format, duplicate detection and the proxy's address rules. A `WARN-` line about the name constraint means this macOS is not enforcing it; the 24-hour lifetime still applies.
 
 To force a fresh certificate authority, delete `~/Library/Application Support/AuthyMigrator` and relaunch.
+
+## Acknowledgments
+
+Thanks to [AlexTech01](https://github.com/AlexTech01/Authy-iOS-MiTM) for the original Authy-iOS-MiTM project and to [Breno Farias](https://github.com/BrenoFariasdaSilva/Authy-iOS-MiTM) for his work on the fork. Both projects helped inform AuthyMigrator’s Swift implementation.
+
+## License
+
+AuthyMigrator is licensed under the [Apache License, Version 2.0](LICENSE).
