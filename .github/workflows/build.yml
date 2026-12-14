@@ -16,3 +16,20 @@ jobs:
         run: ./build.sh
       - name: Self-test
         run: build/AuthyMigrator.app/Contents/MacOS/AuthyMigrator --selftest
+      - name: Proxy smoke test
+        run: |
+          build/AuthyMigrator.app/Contents/MacOS/AuthyMigrator --proxytest 30 &
+          sleep 6
+          curl -sf http://127.0.0.1:8080/ca.pem -o ca.pem
+          # Through the proxy, api.authy.com must verify against the app's own CA...
+          code=$(curl -s -o /dev/null -w '%{http_code}' -x http://127.0.0.1:8080 --cacert ca.pem https://api.authy.com/ || true)
+          echo "intercepted status: $code"
+          test "$code" != "000"
+          # ...and must NOT verify against the normal trust store, which proves it was intercepted.
+          if curl -s -o /dev/null -x http://127.0.0.1:8080 https://api.authy.com/; then echo "not intercepted"; exit 1; fi
+          # Any other host is tunnelled untouched and verifies normally.
+          curl -sf -o /dev/null -x http://127.0.0.1:8080 https://www.apple.com/
+          # The proxy refuses to reach this machine.
+          if curl -s -o /dev/null -x http://127.0.0.1:8080 https://localhost:8443/; then echo "local tunnel allowed"; exit 1; fi
+          wait
+

@@ -561,6 +561,18 @@ final class MitmProxy {
         return Data(html.utf8)
     }
 
+    /// Pairs a certificate with its private key without going through the keychain.
+    /// `SecIdentityCreate` ships in Security.framework on every supported macOS, but only
+    /// recent SDKs declare it, so it is looked up by name to keep the project building with
+    /// older Command Line Tools.
+    static func makeIdentity(certificate: SecCertificate, key: SecKey) -> SecIdentity? {
+        typealias Create = @convention(c) (CFAllocator?, SecCertificate, SecKey) -> Unmanaged<SecIdentity>?
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "SecIdentityCreate") else {
+            return nil
+        }
+        return unsafeBitCast(symbol, to: Create.self)(nil, certificate, key)?.takeRetainedValue()
+    }
+
     // MARK: Plain tunnel for every other host
 
     private func tunnel(_ fd: Int32, host: String) {
@@ -726,7 +738,7 @@ final class MitmProxy {
             onLog?("Could not issue a certificate for \(host)."); return nil
         }
         guard let leafCert = SecCertificateCreateWithData(nil, leafIssued.cert as CFData),
-              let identity = SecIdentityCreate(nil, leafCert, leafIssued.key),
+              let identity = MitmProxy.makeIdentity(certificate: leafCert, key: leafIssued.key),
               let caCert = SecCertificateCreateWithData(nil, ca.certificateDER as CFData) else {
             onLog?("Could not build a TLS identity for \(host)."); return nil
         }
