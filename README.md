@@ -4,7 +4,7 @@ Move all your two-factor authentication codes from **Authy** to the **Apple Pass
 
 ## How it works
 
-Authy doesn't export its tokens easily (see my [Colorado AG complaint](https://colorado.gov/pacific/attorneygeneral)). Authy *does* sync an encrypted backup of your tokens through its API — so this app runs a tiny built-in **MITM proxy** on your Mac. Your iPhone points at it over Wi-Fi, Authy's encrypted backup flows through, you type your Authy backup password once, and the app decrypts everything locally into a CSV ready for Apple Passwords import.
+Authy doesn't export its tokens easily. Authy *does* sync an encrypted backup of your tokens through its API — so this app runs a tiny built-in **MITM proxy** on your Mac. Your iPhone points at it over Wi-Fi, Authy's encrypted backup flows through, you type your Authy backup password once, and the app decrypts everything locally into a CSV ready for Apple Passwords import.
 
 - 100% Swift, Apple frameworks only (`Security` / SecureTransport) — no third-party dependencies
 - Your CA key + tokens never leave the Mac; decryption happens on-device (PBKDF2-SHA1 + AES-256-CBC)
