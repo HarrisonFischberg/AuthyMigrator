@@ -21,7 +21,8 @@ enum Exporter {
                 notes.append("Apple Passwords may not support \(token.digits)-digit codes.")
             }
 
-            lines.append([title, "", username, "", notes.joined(separator: " "), otpAuth]
+            let url = Exporter.urlFor(username: username, issuer: token.issuer)
+            lines.append([title, url, username, "", notes.joined(separator: " "), otpAuth]
                 .map(csvField).joined(separator: ","))
         }
         return Data(lines.joined(separator: "\r\n").utf8)
@@ -50,6 +51,17 @@ enum Exporter {
     private static func isPhoneLike(_ s: String) -> Bool {
         let digits = s.filter { $0.isNumber }.count
         return digits >= 7 && s.count <= 20
+    }
+
+    /// Apple skips rows with a blank/invalid URL. Derive one from an email or issuer
+    /// domain when possible; otherwise use a harmless placeholder.
+    static func urlFor(username: String, issuer: String?) -> String {
+        if let email = username.split(separator: "@").last, !email.isEmpty,
+           looksDomainish(String(email)) {
+            return "https://\(String(email).lowercased())"
+        }
+        if let issuer, looksDomainish(issuer) { return "https://\(issuer.lowercased())" }
+        return "https://example.com"
     }
 
     /// RFC4180 quoting + percent-encoding for the otpauth label.
