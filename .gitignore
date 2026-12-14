@@ -1,2 +1,9 @@
 build/
 .DS_Store
+
+# Never commit migration output or key material
+*.csv
+captures.json
+*.sec1
+*.der
+*.mobileconfig

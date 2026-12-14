@@ -2,16 +2,17 @@ import Foundation
 
 /// One Authy token as it appears inside the encrypted cloud backup.
 struct AuthyToken: Codable {
-    var seed: String? = nil     // decrypted base32 TOTP secret (filled after unlock)
-    let accountType: String?   // email or username shown in Authy
-    let name: String?          // token nickname
-    let issuer: String?        // service name (Google, GitHub, ...)
+    var seed: String? = nil     // decrypted base32 TOTP secret (filled after unlock, never persisted)
+    let accountType: String?   // Authy's icon/brand slug ("google", "authenticator", ...), not an account name
+    let name: String?          // the nickname shown in Authy (user-editable)
+    let issuer: String?        // service name (Google, GitHub, ...), often missing on older tokens
     let digits: Int
     let uniqueID: String
     let encryptedSeedB64: String
     let salt: String
     let kdfIterations: Int
     let uniqueIVHex: String?   // nil => all-zero IV
+    var originalName: String? = nil   // the otpauth label Authy first saw, usually "Issuer:account"
 
     static func parse(_ any: Any) -> AuthyToken? {
         guard let dict = any as? [String: Any],
@@ -35,15 +36,90 @@ struct AuthyToken: Codable {
             encryptedSeedB64: seed,
             salt: salt,
             kdfIterations: iterations,
-            uniqueIVHex: iv
+            uniqueIVHex: iv,
+            originalName: dict["original_name"] as? String
         )
     }
 
-    /// Human-readable label for logs/UI.
+    // MARK: Naming
+
+    private static func clean(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func sameText(_ a: String, _ b: String) -> Bool {
+        a.caseInsensitiveCompare(b) == .orderedSame
+    }
+
+    /// The service and account this token belongs to, worked out from Authy's fields.
+    ///
+    /// Authy keeps the original otpauth label in `original_name` ("Issuer:account"), the
+    /// nickname the user sees in `name`, and uses `account_type` only to pick an icon. The
+    /// icon slug is therefore a last resort for the service and never used as the account.
+    var identity: (issuer: String, account: String) {
+        let nickname = Self.clean(name)
+        let label = Self.clean(originalName) ?? nickname
+
+        var labelIssuer: String?
+        var labelAccount: String?
+        if let label = label, let colon = label.firstIndex(of: ":") {
+            labelIssuer = Self.clean(String(label[label.startIndex..<colon]))
+            labelAccount = Self.clean(String(label[label.index(after: colon)...]))
+        }
+
+        var iconName: String?
+        if let slug = Self.clean(accountType), !Self.sameText(slug, "authenticator") {
+            iconName = slug.capitalized
+        }
+
+        var named = Self.clean(issuer) ?? labelIssuer
+        if named == nil, let nickname = nickname, nickname.contains("@"), let iconName = iconName {
+            // No issuer anywhere and the nickname is an address: the icon is the best service name.
+            named = iconName
+        }
+        let service: String
+        if let named = named {
+            service = named
+        } else if let nickname = nickname {
+            service = nickname
+        } else if let label = label {
+            service = label
+        } else if let iconName = iconName {
+            service = iconName
+        } else {
+            service = "Authy token \(uniqueID)"
+        }
+
+        var account = ""
+        if let labelAccount = labelAccount {
+            account = labelAccount
+        } else if let label = label, !label.contains(":"), !Self.sameText(label, service) {
+            account = label
+        } else if let nickname = nickname, !nickname.contains(":"), !Self.sameText(nickname, service) {
+            account = nickname
+        }
+        return (service, account)
+    }
+
+    /// Title for the exported entry: the nickname the user knows from Authy when it is a plain
+    /// name, otherwise the service.
+    var exportTitle: String {
+        let who = identity
+        if let nickname = Self.clean(name), !nickname.contains(":"), !Self.sameText(nickname, who.account) {
+            return nickname
+        }
+        return who.issuer
+    }
+
+    /// Human-readable label for logs/UI. Never contains secret material.
     var displayName: String {
-        let service = issuer ?? name ?? "unknown"
-        if let acct = accountType, !acct.isEmpty { return "\(service) — \(acct)" }
-        return service
+        let who = identity
+        let title = exportTitle
+        if who.account.isEmpty { return title }
+        return "\(title) — \(who.account)"
     }
 }
 
@@ -58,6 +134,33 @@ enum TokenScanner {
         guard let arrayData = balancedArray(in: data, from: idx),
               let arr = try? JSONSerialization.jsonObject(with: arrayData) as? [Any] else { return [] }
         return arr.compactMap(AuthyToken.parse)
+    }
+
+    /// Describes the structure of a JSON response for troubleshooting: key names, value kinds
+    /// and array sizes only. No value from the response is ever included.
+    static func describeShape(of data: Data) -> String {
+        guard let object = try? JSONSerialization.jsonObject(with: data) else {
+            return "\(data.count) bytes, not JSON"
+        }
+        guard let dict = object as? [String: Any] else {
+            return "\(data.count) bytes, JSON but not an object"
+        }
+        var parts: [String] = []
+        for key in dict.keys.sorted() {
+            if let array = dict[key] as? [Any] {
+                var entryKeys = Set<String>()
+                for entry in array {
+                    if let entryDict = entry as? [String: Any] {
+                        for entryKey in entryDict.keys { entryKeys.insert(entryKey) }
+                    }
+                }
+                let keyList = entryKeys.sorted().joined(separator: " ")
+                parts.append("\(key)[\(array.count)]{\(keyList)}")
+            } else {
+                parts.append(key)
+            }
+        }
+        return "\(data.count) bytes; " + parts.joined(separator: ", ")
     }
 
     /// Returns the bytes of the `[ ... ]` array starting at `start`, honoring strings/escapes.

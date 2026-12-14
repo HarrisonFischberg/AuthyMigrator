@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import CommonCrypto
 
 // MARK: - Minimal DER encoder (only what X.509 needs)
 
@@ -58,9 +59,13 @@ enum DER {
 
     /// UTCTime, e.g. "261213120000Z". Valid until 2050 which is plenty here.
     static func utcTime(_ date: Date) -> Data {
+        // Pin the calendar and locale: with the user's defaults, a Buddhist or Japanese
+        // calendar or non-Latin digits would produce a certificate no client can parse.
         let formatter = DateFormatter()
-        formatter.dateFormat = "yyMMddHHmmss'Z'"
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyMMddHHmmss'Z'"
         return tlv(0x17, Data(formatter.string(from: date).utf8))
     }
 
@@ -106,52 +111,99 @@ struct CertificateAuthority {
     private static let oidECDSAWithSHA256 = [1, 2, 840, 10045, 4, 3, 2]
     private static let oidBasicConstraints = [2, 5, 29, 19]
     private static let oidSubjectAltName = [2, 5, 29, 17]
+    private static let oidNameConstraints = [2, 5, 29, 30]
     private static let oidExtKeyUsage = [2, 5, 29, 37]
     private static let oidExtKeyUsageServerAuth = [1, 3, 6, 1, 5, 5, 7, 3, 1]
 
+    /// The only hosts this tool decrypts. The proxy intercepts exactly these names and the CA
+    /// is name-constrained to them, so the CA cannot vouch for any other site.
+    static let interceptHosts = ["api.authy.com"]
+
+    /// The CA only has to outlive one migration. A short life limits what a leftover
+    /// trusted profile on the iPhone is worth to anyone who later obtains the key.
+    static let caLifetime: TimeInterval = 86400
+    static let leafLifetime: TimeInterval = 86400
+
     var certificatePEM: Data { Self.pemEncode(certificateDER, label: "CERTIFICATE") }
+
+    /// SHA-256 of the CA certificate, to compare by eye with what the iPhone shows before
+    /// trusting it. The certificate is fetched over plain HTTP, so this is the only check
+    /// that the profile installed is the one this Mac generated.
+    var sha256Fingerprint: String {
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        certificateDER.withUnsafeBytes { raw in
+            _ = CC_SHA256(raw.baseAddress, CC_LONG(raw.count), &digest)
+        }
+        return digest.map { String(format: "%02X", $0) }.joined(separator: " ")
+    }
 
     // MARK: Persistence
 
-    private static var supportDirectory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = base.appendingPathComponent("AuthyMigrator", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+    private static var certFileURL: URL { SecureStore.directory.appendingPathComponent("authymigrator-ca.der") }
+    private static var keyFileURL: URL { SecureStore.directory.appendingPathComponent("authymigrator-ca-key.sec1") }
+    private static var metaFileURL: URL { SecureStore.directory.appendingPathComponent("authymigrator-ca-meta.json") }
+
+    /// Bumped whenever the CA's shape changes, so CAs written by older builds are replaced.
+    private static let metaVersion = 2
+
+    private struct Meta: Codable {
+        let version: Int
+        let notAfter: Double   // seconds since 1970
     }
 
-    private static var certFileURL: URL { supportDirectory.appendingPathComponent("authymigrator-ca.der") }
-    private static var keyFileURL: URL { supportDirectory.appendingPathComponent("authymigrator-ca-key.sec1") }
-
-    /// Loads the persisted CA, creating (and persisting) one on first run so the
-    /// iPhone only has to trust it once.
+    /// Loads the persisted CA, creating (and persisting) one when there is none, when it was
+    /// written by an older build (unconstrained, five-year CA), or when it is about to expire.
     static func loadOrCreate() throws -> CertificateAuthority {
-        if let certData = try? Data(contentsOf: certFileURL),
-           let keySEC1 = try? Data(contentsOf: keyFileURL) {
-            var importError: Unmanaged<CFError>?
-            if let key = SecKeyCreateWithData(keySEC1 as CFData, [
-                kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-                kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
-            ] as CFDictionary, &importError) {
-                return CertificateAuthority(certificateDER: certData, privateKey: key)
-            }
-        }
+        if let existing = loadPersisted() { return existing }
 
-        let ca = try generate()
-        persist(ca)
+        let notAfter = Date().addingTimeInterval(caLifetime)
+        let ca = try generate(notAfter: notAfter)
+        persist(ca, notAfter: notAfter)
         return ca
     }
 
-    static func persist(_ ca: CertificateAuthority) {
-        try? ca.certificateDER.write(to: certFileURL)
-        if let sec1 = exportPrivateKeySEC1(ca.privateKey) {
-            try? sec1.write(to: keyFileURL)
+    private static func loadPersisted() -> CertificateAuthority? {
+        guard let metaData = try? Data(contentsOf: metaFileURL),
+              let meta = try? JSONDecoder().decode(Meta.self, from: metaData),
+              meta.version == metaVersion,
+              Date().timeIntervalSince1970 < meta.notAfter - 3600,
+              let certData = try? Data(contentsOf: certFileURL),
+              let keyData = try? Data(contentsOf: keyFileURL) else { return nil }
+
+        var importError: Unmanaged<CFError>?
+        guard let key = SecKeyCreateWithData(keyData as CFData, [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+        ] as CFDictionary, &importError) else {
+            importError?.release()
+            return nil
+        }
+        return CertificateAuthority(certificateDER: certData, privateKey: key)
+    }
+
+    private static func persist(_ ca: CertificateAuthority, notAfter: Date) {
+        deleteFromDisk()
+        SecureStore.writePrivate(ca.certificateDER, to: certFileURL)
+        if let keyData = exportPrivateKeySEC1(ca.privateKey) {
+            SecureStore.writePrivate(keyData, to: keyFileURL)
+        }
+        let meta = Meta(version: metaVersion, notAfter: notAfter.timeIntervalSince1970)
+        if let metaData = try? JSONEncoder().encode(meta) {
+            SecureStore.writePrivate(metaData, to: metaFileURL)
+        }
+    }
+
+    /// Removes the CA key and certificate from this Mac. Call when the migration is finished:
+    /// once the key is gone, a profile left behind on the iPhone can no longer be abused.
+    static func deleteFromDisk() {
+        for url in [keyFileURL, certFileURL, metaFileURL] {
+            SecureStore.wipeAndDelete(url)
         }
     }
 
     // MARK: Generation
 
-    private static func generate() throws -> CertificateAuthority {
+    private static func generate(notAfter: Date) throws -> CertificateAuthority {
         var error: Unmanaged<CFError>?
         let attributes: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
@@ -161,24 +213,25 @@ struct CertificateAuthority {
             throw error?.takeRetainedValue() ?? NSError(domain: "AuthyMigrator", code: 1)
         }
 
-        // Self-signed root CA.
+        // Self-signed root CA, name-constrained to the hosts this tool intercepts.
         let spki = try subjectPublicKeyInfo(for: caKey)
-        let now = Date()
         let der = buildCertificateDER(
             subjectCommonName: "AuthyMigrator Root CA",
             issuerCommonName: "AuthyMigrator Root CA",
             subjectSPKI: spki,
-            notBefore: now.addingTimeInterval(-86400),
-            notAfter: now.addingTimeInterval(365 * 86400 * 5),
+            notBefore: Date().addingTimeInterval(-86400),
+            notAfter: notAfter,
             signingKey: caKey,
             isCA: true,
-            dnsNames: []
+            dnsNames: [],
+            permittedDNSNames: interceptHosts
         )
         return CertificateAuthority(certificateDER: der, privateKey: caKey)
     }
 
-    /// Issues a leaf certificate for the Authy API hosts, signed by this CA.
-    func issueLeaf(dnsNames: [String], commonName: String = "AuthyMigrator Proxy") throws -> (cert: Data, key: SecKey) {
+    /// Issues a short-lived leaf certificate for `dnsNames`, signed by this CA.
+    /// The common name defaults to the first DNS name so it also satisfies the CA's name constraint.
+    func issueLeaf(dnsNames: [String], commonName: String? = nil) throws -> (cert: Data, key: SecKey) {
         var error: Unmanaged<CFError>?
         guard let leafKey = SecKeyCreateRandomKey([
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
@@ -188,12 +241,14 @@ struct CertificateAuthority {
         }
         let leafSPKI = try Self.subjectPublicKeyInfo(for: leafKey)
         let now = Date()
+        let fallbackName: String = dnsNames.first ?? "AuthyMigrator Proxy"
+        let leafName: String = commonName ?? fallbackName
         let der = CertificateAuthority.buildCertificateDER(
-            subjectCommonName: commonName,
+            subjectCommonName: leafName,
             issuerCommonName: "AuthyMigrator Root CA",
             subjectSPKI: leafSPKI,
             notBefore: now.addingTimeInterval(-86400),
-            notAfter: now.addingTimeInterval(365 * 86400),
+            notAfter: now.addingTimeInterval(Self.leafLifetime),
             signingKey: privateKey,
             isCA: false,
             dnsNames: dnsNames
@@ -201,32 +256,22 @@ struct CertificateAuthority {
         return (der, leafKey)
     }
 
-    /// SubjectPublicKeyInfo DER for a generated P-256 key.
+    /// SubjectPublicKeyInfo DER for a P-256 key pair.
     private static func subjectPublicKeyInfo(for key: SecKey) throws -> Data {
-        // Preferred path: export the public half as X.509 SubjectPublicKeyInfo
-        // (kSecFormatOpenSSL, raw value 1). Verified to produce valid SPKI DER.
-        let publicKey = SecKeyCopyPublicKey(key)
-        if let pub = publicKey {
-            var exported: CFData?
-            if let fmt = SecExternalFormat(rawValue: 1) {
-                _ = SecItemExport(pub, fmt, [], nil, &exported)
-                if let der = exported as Data?, !der.isEmpty, der.first == 0x30 {
-                    return der
-                }
-            }
+        // Always go through the public half. The external form of a P-256 *private* key is
+        // 04 || X || Y || K, so anything derived from it by slicing bytes risks copying the
+        // secret scalar K into a certificate that is then served to the network.
+        guard let publicKey = SecKeyCopyPublicKey(key) else {
+            throw NSError(domain: "AuthyMigrator", code: 3)
         }
-
-        // Fallback: external representation of the key itself.
         var error: Unmanaged<CFError>?
-        guard let external = SecKeyCopyExternalRepresentation(key, &error) as Data? else {
+        guard let point = SecKeyCopyExternalRepresentation(publicKey, &error) as Data? else {
             throw error?.takeRetainedValue() ?? NSError(domain: "AuthyMigrator", code: 3)
         }
-        // If we already got SPKI (starts with SEQUENCE), use it directly.
-        if external.first == 0x30 { return external }
-
-        precondition(!external.isEmpty)
-        // Best effort: treat trailing 64 bytes as X||Y of an uncompressed point.
-        let point = Data([0x04]) + external.suffix(64)
+        // A P-256 public key is the uncompressed point 04 || X (32 bytes) || Y (32 bytes).
+        guard point.count == 65, point.first == 0x04 else {
+            throw NSError(domain: "AuthyMigrator", code: 4)
+        }
         let algorithmIdentifier = DER.seq([
             DER.oid([1, 2, 840, 10045, 2, 1]),   // id-ecPublicKey
             DER.oid([1, 2, 840, 10045, 3, 1, 7]) // prime256v1
@@ -251,7 +296,8 @@ struct CertificateAuthority {
         notAfter: Date,
         signingKey: SecKey,
         isCA: Bool,
-        dnsNames: [String]
+        dnsNames: [String],
+        permittedDNSNames: [String] = []
     ) -> Data {
         let signatureAlgorithm = DER.seq([DER.oid(oidECDSAWithSHA256)])
 
@@ -268,6 +314,21 @@ struct CertificateAuthority {
         if isCA { bcExtensionParts.append(DER.booleanTrue) }
         bcExtensionParts.append(DER.octetString(basicConstraintsValue))
         extensions.append(DER.seq(bcExtensionParts))
+
+        if isCA && !permittedDNSNames.isEmpty {
+            // nameConstraints (critical, OID 2.5.29.30): this CA may only vouch for the listed
+            // DNS names and their subdomains. A client that honours the extension rejects any
+            // certificate this CA signs for another site, so a stolen CA key is of little use.
+            //   NameConstraints ::= SEQUENCE { permittedSubtrees [0] GeneralSubtrees }
+            //   GeneralSubtree  ::= SEQUENCE { base GeneralName }   -- dNSName is [2] IA5String
+            let subtrees = permittedDNSNames.map { DER.seq([DER.tlv(0x82, Data($0.utf8))]) }
+            let permittedSubtrees = DER.tlv(0xA0, subtrees.reduce(Data(), +))
+            extensions.append(DER.seq([
+                DER.oid(oidNameConstraints),
+                DER.booleanTrue,
+                DER.octetString(DER.seq([permittedSubtrees])),
+            ]))
+        }
 
         if !isCA {
             // extKeyUsage = serverAuth (extension OID 2.5.29.37)
@@ -319,10 +380,9 @@ struct CertificateAuthority {
         return out
     }
 
-    /// .mobileconfig that installs the CA as a trusted root on iOS.
-    static func mobileconfigPEM() -> Data {
-        let caDER = (try? loadOrCreate().certificateDER) ?? Data()
-        let base64 = caDER.base64EncodedString(options: [.lineLength64Characters])
+    /// .mobileconfig that installs this CA as a root on iOS.
+    func mobileconfig() -> Data {
+        let base64 = certificateDER.base64EncodedString(options: [.lineLength64Characters])
         let xml = """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
